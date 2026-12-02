@@ -73,3 +73,7 @@ Optional synthetic recording integration: `./test.sh --recording-av` encodes gen
 ## Windows preview
 
 [Windows x64 unsigned preview](https://github.com/Jerryb0t/LightCapture/tree/windows-preview/Windows) is maintained on a separate preview branch; its features and validation differ from macOS.
+
+## Action Sounds
+
+LightCapture plays a sound by default for completed screenshots, scrolling captures, and copies from the annotation editor. Turn it off in settings. For feedback on Command+C/V in other apps, enable the global shortcut option and grant Input Monitoring in macOS Privacy & Security. It does not intercept keystrokes, read clipboard content, detect whether paste succeeded in another app, or cover context menus. The audio is read from your local ChatGPT or Codex installation and is not bundled. If it is missing, LightCapture stays silent.

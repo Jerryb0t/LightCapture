@@ -85,3 +85,7 @@ open build/轻截.app
 ## Windows 预览
 
 [Windows x64 未签名预览版](https://github.com/Jerryb0t/LightCapture/tree/windows-preview/Windows)。这是独立预览分支，不代表 macOS 功能或验证范围。
+
+## 操作提示音
+
+截图、长截图及标注复制默认播放提示音，可在设置里关闭。勾选「全局 ⌘C / ⌘V 提示音」并在 macOS「隐私与安全性 → 输入监控」授权后，轻截也会为其他 App 的这两个快捷键播放提示音。它不拦截按键，不读取剪贴板内容，也不判断其他 App 是否实际完成粘贴，不覆盖右键菜单。音效从本机安装的 ChatGPT 或 Codex 读取，不随轻截分发；找不到音效时保持静音。

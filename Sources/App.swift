@@ -20,6 +20,8 @@ import AVFoundation
         let updateReleaseButton=NSButton(title:L("下载并安装…"),target:nil,action:nil)
         let updateStatus=NSTextField(wrappingLabelWithString:"")
         let copyOnly=NSButton(checkboxWithTitle:L("截图仅复制到剪贴板，不保存文件"),target:nil,action:nil)
+        let screenshotSound=NSButton(checkboxWithTitle:L("截图与标注复制提示音"),target:nil,action:nil)
+        let clipboardSound=NSButton(checkboxWithTitle:L("全局 ⌘C / ⌘V 提示音"),target:nil,action:nil)
         let loginCheckbox=NSButton(checkboxWithTitle:L("登录 Mac 后自动运行"),target:nil,action:nil)
         let loginHint=NSTextField(wrappingLabelWithString:"")
         let mainStopButton=NSButton(title:L("停止并保存"),target:nil,action:nil)
@@ -51,6 +53,7 @@ import AVFoundation
     var storage:CaptureStorage { CaptureStorage.shared }
     let selector=SelectionController()
     let recorder=CaptureEngine()
+    let actionSounds=ActionSoundFeedback()
     var updatePreferences=UserDefaults.standard
     private var updateTask:Task<Void,Never>?
     private var automaticCheckInFlight=false
@@ -100,10 +103,12 @@ import AVFoundation
         let login=LoginLaunch.isLoginEvent(NSAppleEventManager.shared().currentAppleEvent)
         visibility.start(login:login)
         buildMenu(); registerHotkeys()
+        if UserDefaults.standard.bool(forKey:ActionSoundFeedback.clipboardKey){actionSounds.startShortcuts()}
         if !login{showWindow()}
         checkAutomaticallyIfDue()
         NotificationCenter.default.addObserver(self,selector:#selector(recordingScreensChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
     }
+    func applicationWillTerminate(_ notification: Notification){actionSounds.stopShortcuts()}
     func buildUI() {
         guard settings == nil else{return}
         let ui=SettingsUI();settings=ui
@@ -150,6 +155,13 @@ import AVFoundation
         let audioSettings=NSStackView(views:[ui.audio,ui.microphone]);audioSettings.spacing=14
         let settings=NSStackView(views:[videoSettings,audioSettings,ui.copyOnly]);settings.orientation = .vertical;settings.alignment = .leading;settings.spacing=7
         let preferences=UserDefaults.standard
+        ui.screenshotSound.state=(preferences.object(forKey:ActionSoundFeedback.screenshotKey) == nil || preferences.bool(forKey:ActionSoundFeedback.screenshotKey)) ? .on : .off
+        ui.screenshotSound.target=self;ui.screenshotSound.action=#selector(toggleScreenshotSound)
+        ui.clipboardSound.state=preferences.bool(forKey:ActionSoundFeedback.clipboardKey) ? .on : .off
+        ui.clipboardSound.target=self;ui.clipboardSound.action=#selector(toggleClipboardSound)
+        ui.clipboardSound.toolTip=L("只识别 ⌘C、⌘V，不读取剪贴板；需系统输入监控权限。")
+        let feedbackSettings=NSStackView(views:[ui.screenshotSound,ui.clipboardSound]);feedbackSettings.spacing=14
+        settings.addArrangedSubview(feedbackSettings)
         ui.audio.state=(preferences.object(forKey:"audio") == nil || preferences.bool(forKey:"audio")) ? .on : .off;ui.audio.target=self;ui.audio.action=#selector(settingsChanged)
         ui.microphone.state=preferences.bool(forKey:"recordingMicrophone") ? .on : .off
         ui.microphone.target=self;ui.microphone.action=#selector(settingsChanged)
@@ -283,7 +295,10 @@ import AVFoundation
             catch{changingLogin=false;refreshLoginItem();self.settings?.loginHint.stringValue=L("设置失败：")+error.localizedDescription}
         }
     }
-    func applicationDidBecomeActive(_ notification:Notification){refreshLoginItem()}
+    func applicationDidBecomeActive(_ notification:Notification){
+        refreshLoginItem()
+        if UserDefaults.standard.bool(forKey:ActionSoundFeedback.clipboardKey){actionSounds.startShortcuts()}
+    }
     @objc func changeShortcut(){
         guard !busy,shortcutMonitor == nil,let settings else{return}
         for ref in hotkeys {if let ref {UnregisterEventHotKey(ref)}};hotkeys.removeAll()
@@ -304,6 +319,29 @@ import AVFoundation
         }
     }
     func endShortcut(){if let monitor=shortcutMonitor{NSEvent.removeMonitor(monitor)};shortcutMonitor=nil;settings?.shortcutButton.title=L("修改…");registerHotkeys()}
+
+    @objc func toggleScreenshotSound(_ sender:NSButton){
+        UserDefaults.standard.set(sender.state == .on,forKey:ActionSoundFeedback.screenshotKey)
+        if sender.state == .on { showMissingSoundIfNeeded() }
+    }
+    @objc func toggleClipboardSound(_ sender:NSButton){
+        let enabled=sender.state == .on
+        UserDefaults.standard.set(enabled,forKey:ActionSoundFeedback.clipboardKey)
+        guard enabled else {actionSounds.stopShortcuts();return}
+        if !actionSounds.startShortcuts(){
+            if !CGPreflightListenEventAccess(){_ = CGRequestListenEventAccess()}
+            if !actionSounds.startShortcuts(){
+                statusMessage=L("请在系统设置 → 隐私与安全性 → 输入监控允许轻截；如有提示，退出并重开轻截。")
+                return
+            }
+        }
+        showMissingSoundIfNeeded()
+    }
+    private func showMissingSoundIfNeeded(){
+        if ActionSoundFeedback.notificationSoundURL() == nil {
+            statusMessage=L("未找到 Codex 提示音，请确认已安装 ChatGPT 或 Codex 桌面版。")
+        }
+    }
 
     @objc func settingsChanged(){
         guard let settings else{return}
@@ -395,7 +433,7 @@ import AVFoundation
         if target.mode == .longScreenshot {selected.frozenImage=target.frozenImage;beginLong(selected);return}
         CaptureDiagnostics.record(.captureBegin)
         if let image=target.frozenImage {
-            do{CaptureDiagnostics.record(.captureComplete);if target.annotationRequested{showEditor(image,category:"截图",target:selected)}else{try finalizeScreenshot(image)}}
+            do{CaptureDiagnostics.record(.captureComplete);if target.annotationRequested{showEditor(image,category:"截图",target:selected);actionSounds.screenshotCompleted()}else{try finalizeScreenshot(image)}}
             catch{setBusy(false);report(error)}
             return
         }
@@ -407,6 +445,7 @@ import AVFoundation
             guard let data=NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]) else{CaptureDiagnostics.record(.clipboardFailed);return false}
             NSPasteboard.general.clearContents();let ok=NSPasteboard.general.setData(data,forType:.png);CaptureDiagnostics.record(ok ? .clipboardOK : .clipboardFailed);return ok
         },save:{[weak self] image in self?.saveImage(image,category:"截图")})
+        actionSounds.screenshotCompleted()
         if screenshotCopyOnly {setBusy(false);statusMessage=L("已复制截图，未保存文件。");showFeedback(L("已复制 · 未保存文件"))}
     }
     func showEditor(_ image:CGImage,category:String,target:CaptureTarget?=nil){
@@ -421,7 +460,12 @@ import AVFoundation
             beforeLong:onLong == nil ? nil : {[weak self] in
                 guard let self else{return L("无法启动长截图，请重试。")}
                 return self.prepareLongKeys()
-            },copyOnly:screenshotCopyOnly)
+            },copyOnly:screenshotCopyOnly,onCopied:{[weak self] in
+                guard let self else{return}
+                if self.actionSounds.observesShortcuts, let event=NSApp.currentEvent, event.type == .keyDown,
+                    let cgEvent=event.cgEvent, ClipboardShortcut.match(keyCode:Int64(event.keyCode),flags:cgEvent.flags,isRepeat:event.isARepeat) == .copy { return }
+                self.actionSounds.screenshotCompleted()
+            })
         editor?.show()
     }
     func saveImage(_ image:CGImage,category:String){
@@ -483,7 +527,7 @@ import AVFoundation
             guard let self else{return}
             self.longKeys.stop();self.dismissControls();self.longTarget=nil
             switch result {
-            case .success(let image):self.saveImage(image,category:"长截图")
+            case .success(let image):self.actionSounds.screenshotCompleted();self.saveImage(image,category:"长截图")
             case .failure(let error):
                 if let partial {
                     self.showEditor(partial,category:"长截图")

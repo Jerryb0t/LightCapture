@@ -144,6 +144,7 @@ enum CaptureEditorRenderer {
     private let onLong: (() -> Void)?
     private let beforeLong: (() -> String?)?
     private let copyOnly: Bool
+    private let onCopied: (() -> Void)?
     private let pasteboard: NSPasteboard
     private var modes: NSSegmentedControl!
     private let canvas: CaptureEditorCanvas
@@ -154,10 +155,10 @@ enum CaptureEditorRenderer {
     init(image: CGImage, onSave: @escaping(CGImage)->Void, onCancel: @escaping()->Void,
          onRecord: (() -> Void)? = nil, onLong: (() -> Void)? = nil,
          beforeLong: (() -> String?)? = nil, copyOnly: Bool = false,
-         pasteboard: NSPasteboard = .general) {
+         pasteboard: NSPasteboard = .general, onCopied: (() -> Void)? = nil) {
         self.image = image; self.onSave = onSave; self.onCancel = onCancel
         self.onRecord = onRecord; self.onLong = onLong; self.beforeLong = beforeLong
-        self.copyOnly = copyOnly; self.pasteboard = pasteboard
+        self.copyOnly = copyOnly; self.pasteboard = pasteboard; self.onCopied = onCopied
         canvas = CaptureEditorCanvas(image: image)
         super.init()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720), styleMask: [.titled,.closable,.resizable,.miniaturizable], backing: .buffered, defer: false)
@@ -259,6 +260,7 @@ enum CaptureEditorRenderer {
         pasteboard.clearContents()
         let copied = pasteboard.setData(data, forType: .png)
         message.stringValue = copied ? L("已复制 PNG，可粘贴到聊天或文档中") : L("复制失败，请重试")
+        if copied { onCopied?() }
         return copied
     }
     @objc private func copyImage() {
