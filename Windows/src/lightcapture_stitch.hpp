@@ -26,8 +26,8 @@ class VerticalStitch {
 public:
     static constexpr std::size_t default_budget = 24'000'000 * std::size_t{4};
     static constexpr int max_dimension = 32'768;
-    explicit VerticalStitch(std::size_t budget_bytes = default_budget) noexcept
-        : budget_(std::min(budget_bytes, default_budget)) {}
+    explicit VerticalStitch(std::size_t budget_bytes = default_budget,bool repair_edges=false) noexcept
+        : budget_(std::min(budget_bytes, default_budget)), repair_edges_(repair_edges) {}
     ~VerticalStitch() { std::free(pixels_); }
     VerticalStitch(const VerticalStitch&) = delete;
     VerticalStitch& operator=(const VerticalStitch&) = delete;
@@ -112,6 +112,17 @@ public:
         const int new_height = height_ + best;
         if (new_height > max_dimension || std::size_t(new_height) > budget_ / row_bytes ||
             !ensure(row_bytes * std::size_t(new_height))) return StitchResult::Limit;
+        if (repair_edges_) {
+            const int overlap = viewport_ - top - bottom - best;
+            const int band = std::min(64, overlap);
+            const std::size_t edge_bytes = std::size_t(std::min(64,width_/8)) * 4;
+            for (int y=0;y<band;y++) {
+                auto *dst=pixels_+row_bytes*(height_-bottom-band+y);
+                const auto *src=row(view,top+overlap-band+y);
+                std::memcpy(dst,src,edge_bytes);
+                std::memcpy(dst+row_bytes-edge_bytes,src+row_bytes-edge_bytes,edge_bytes);
+            }
+        }
         // Replace the old footer with the new tail (new rows followed by one footer).
         for (int y = 0; y < best + bottom; ++y)
             std::memcpy(pixels_ + row_bytes * (height_ - bottom + y),
@@ -230,6 +241,7 @@ private:
     std::uint8_t* pixels_{};
     std::size_t capacity_{};
     std::size_t budget_;
+    const bool repair_edges_;
     std::uint64_t signature_{};
     int width_{}, height_{}, viewport_{}, top_{}, bottom_{}, last_added_{};
 };

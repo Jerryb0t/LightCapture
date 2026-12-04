@@ -1,7 +1,7 @@
 #include "lightcapture_stitch.hpp"
 #include <new>
 extern "C" {
-void *lc_stitch_new(void){try{return new lightcapture::VerticalStitch;}catch(...){return nullptr;}}
+void *lc_stitch_new(int snapped){try{return new lightcapture::VerticalStitch(lightcapture::VerticalStitch::default_budget,snapped!=0);}catch(...){return nullptr;}}
 void lc_stitch_free(void *h){delete static_cast<lightcapture::VerticalStitch*>(h);}
 int lc_stitch_add(void *h,const uint8_t *p,int w,int r){
     if(!h)return -1;

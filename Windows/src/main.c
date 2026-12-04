@@ -14,6 +14,9 @@
 #include <math.h>
 #include <string.h>
 #include <wchar.h>
+#include "lc_palette.h"
+#include "feedback.h"
+#include "scrollbar_cleanup.h"
 #include "lightcapture_video.h"
 #include "long_outline.h"
 #include "long_finish.h"
@@ -28,6 +31,7 @@ extern void lc_hide_support(void);
 #define LONG_TIMER 1
 #define LONG_SAMPLE_MS 180
 #define REOPEN (WM_APP+1)
+#define CLIPBOARD_FEEDBACK (WM_APP+2)
 #define SETTINGS_CAPTURE 10
 #define SETTINGS_CHOOSE 11
 #define SETTINGS_OPEN 12
@@ -51,8 +55,12 @@ typedef struct {
     int width, height;
 } Image;
 typedef struct { RECT area; HWND window; } Candidate;
-enum { NONE, PEN, ARROW, BOX, TEXT };
+enum { NONE, PEN, ARROW, BOX, ELLIPSE, TEXT };
+enum { ACT_PEN,ACT_ARROW,ACT_BOX,ACT_ELLIPSE,ACT_TEXT,ACT_UNDO,ACT_COPY,ACT_SAVE,ACT_LONG,ACT_RECORD,ACT_CANCEL,ACTION_COUNT };
 static HINSTANCE instance;
+static HHOOK clipboardHook;
+static BOOL soundCapture=TRUE,soundClipboard=FALSE,heldCopy,heldPaste;
+static HFONT titleFont;
 static HWND mainWindow, dispatchWindow, overlay, longControl;
 static HWND preOverlayFocus, hoverWindow, selectedWindow;
 static HDC frozenDc;
@@ -63,13 +71,26 @@ static Candidate candidates[MAX_CANDIDATES];
 static size_t candidateCount;
 static BOOL isZh, selecting, dragged, annotating, saveWithCopy=TRUE;
 static POINT anchor, current, lastInk;
-static RECT toolbar, actions[9], modeToggle, modeMonitor;
+static RECT toolbar, actions[ACTION_COUNT], modeToggle, modeMonitor;
+static RECT colorRow, swatches[4], moreColor, spectrumPanel, spectrum, brightness;
+static BOOL paletteOpen,recordSelection;
+static int colorDrag;
+static double hue=0.0,saturation=.67,value=.98;
+static const COLORREF quickColors[4]={RGB(250,87,84),RGB(58,139,253),RGB(46,193,122),RGB(249,204,58)};
+static int quickSelected=0;
+#define UNDO_SLOTS 12
+#define UNDO_BUDGET (96u * 1024u * 1024u)
+typedef struct { RECT area; BYTE *data; size_t bytes; } UndoFrame;
+static UndoFrame undoFrames[UNDO_SLOTS];
+static unsigned undoCount;
+static size_t undoBytes;
+static COLORREF ink=RGB(250,87,84);
 static enum LcCaptureMode selectionMode;
 static int tool;
 static unsigned hotMods=0, hotKey=VK_F2;
 static WCHAR outputDir[MAX_PATH], exe[MAX_PATH];
 static HFONT font;
-static const COLORREF accent=RGB(95,176,254), ink=RGB(250,87,84);
+static const COLORREF accent=RGB(95,176,254);
 
 static const WCHAR *tr(const WCHAR *cn,const WCHAR *en){return isZh?cn:en;}
 static int width(RECT r){return r.right-r.left;}
@@ -109,6 +130,29 @@ static void load_settings(void) {
             CoTaskMemFree(path);
         }
     }
+}
+/* Opt-in observer: matches only Ctrl+C/Ctrl+V, never consumes keys or reads clipboard contents. */
+static LRESULT CALLBACK clipboard_keys(int code,WPARAM msg,LPARAM data){
+    if(code==HC_ACTION){
+        const KBDLLHOOKSTRUCT *e=(const KBDLLHOOKSTRUCT *)data;
+        if(e->vkCode=='C'||e->vkCode=='V'){
+            BOOL *held=e->vkCode=='C'?&heldCopy:&heldPaste;
+            if(msg==WM_KEYUP||msg==WM_SYSKEYUP)*held=FALSE;
+            if((msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN)&&!(e->flags&LLKHF_INJECTED)&&!*held){
+                *held=TRUE;
+                if(!overlay&&!longControl&&(GetAsyncKeyState(VK_CONTROL)&0x8000)&&
+                   !(GetAsyncKeyState(VK_MENU)&0x8000)&&!(GetAsyncKeyState(VK_SHIFT)&0x8000)&&
+                   !(GetAsyncKeyState(VK_LWIN)&0x8000)&&!(GetAsyncKeyState(VK_RWIN)&0x8000))
+                    PostMessageW(dispatchWindow,CLIPBOARD_FEEDBACK,e->vkCode=='C'?LC_COPY:LC_PASTE,0);
+            }
+        }
+    }
+    return CallNextHookEx(NULL,code,msg,data);
+}
+static BOOL set_clipboard_observer(BOOL on){
+    if(!on&&clipboardHook){UnhookWindowsHookEx(clipboardHook);clipboardHook=NULL;heldCopy=heldPaste=FALSE;}
+    if(on&&!clipboardHook)clipboardHook=SetWindowsHookExW(WH_KEYBOARD_LL,clipboard_keys,instance,0);
+    return !on||clipboardHook!=NULL;
 }
 static BOOL output_named(WCHAR *buffer,size_t count,BOOL folderOnly,const WCHAR *subdir,const WCHAR *extension) {
     WCHAR dir[MAX_PATH];
@@ -191,7 +235,7 @@ static BOOL copy_dib(const Image *d) {
     if(!data)return FALSE;
     BYTE *locked=GlobalLock(data);
     if(!locked){GlobalFree(data);return FALSE;}
-    BITMAPINFOHEADER header=d->info.bmiHeader;
+    BITMAPINFOHEADER header={.biSize=sizeof header,.biWidth=d->width,.biPlanes=1,.biBitCount=32,.biCompression=BI_RGB};
     header.biHeight=d->height; // bottom-up CF_DIB for broad target app compatibility
     header.biSizeImage=(DWORD)size;
     memcpy(locked,&header,sizeof header);
@@ -260,13 +304,47 @@ static BOOL freeze_screen(void) {
     if(screen)ReleaseDC(NULL,screen);
     return ok;
 }
+static void clear_undo(void){
+    for(unsigned i=0;i<undoCount;i++)free(undoFrames[i].data);
+    undoCount=0;undoBytes=0;
+}
+static void mark_undo(void){
+    if(!has_area(selection))return;
+    const size_t rowBytes=(size_t)width(selection)*4, bytes=rowBytes*height(selection);
+    if(bytes>UNDO_BUDGET){clear_undo();return;}
+    while(undoCount&&(undoCount>=UNDO_SLOTS||undoBytes+bytes>UNDO_BUDGET)){
+        free(undoFrames[0].data);undoBytes-=undoFrames[0].bytes;
+        --undoCount;
+        memmove(undoFrames,undoFrames+1,undoCount*sizeof *undoFrames);
+    }
+    BYTE *data=malloc(bytes);
+    if(!data){clear_undo();return;}
+    GdiFlush();
+    for(int y=0;y<height(selection);y++)memcpy(data+(size_t)y*rowBytes,
+        (BYTE*)frozen.pixels+((size_t)(selection.top+y)*frozen.width+selection.left)*4,rowBytes);
+    undoFrames[undoCount++]=(UndoFrame){selection,data,bytes};undoBytes+=bytes;
+}
+static void undo_mark(void){
+    if(!undoCount)return;
+    UndoFrame undo=undoFrames[--undoCount];
+    RECT r=undo.area;
+    const size_t rowBytes=(size_t)width(r)*4;
+    GdiFlush();
+    for(int y=0;y<height(r);y++)memcpy(
+        (BYTE*)frozen.pixels+((size_t)(r.top+y)*frozen.width+r.left)*4,
+        undo.data+(size_t)y*rowBytes,rowBytes);
+    free(undo.data);undoBytes-=undo.bytes;
+    InvalidateRect(overlay,NULL,FALSE);
+}
 static void release_freeze(void) {
     if(frozenDc){if(frozenOld&&frozenOld!=HGDI_ERROR)SelectObject(frozenDc,frozenOld);DeleteDC(frozenDc);}
     frozenDc=NULL;frozenOld=NULL;
     image_free(&frozen);
+    clear_undo();
     selecting=dragged=annotating=FALSE;
     tool=NONE;hover=selection=toolbar=modeToggle=modeMonitor=(RECT){0};
     selectionMode=LC_CAPTURE_SCREENSHOT;
+    paletteOpen=recordSelection=FALSE;colorDrag=0;
     hoverWindow=selectedWindow=NULL;
 }
 static void finish_capture(BOOL copy,BOOL save) {
@@ -280,9 +358,10 @@ static void finish_capture(BOOL copy,BOOL save) {
       (size_t)crop.width*4);
     BOOL c=!copy||copy_dib(&crop);
     WCHAR path[MAX_PATH]={0};
-    BOOL s=!save||(output_path(path,MAX_PATH,FALSE)&&write_png_atomic(&crop,path));
+    BOOL s=!save||!c||(output_path(path,MAX_PATH,FALSE)&&write_png_atomic(&crop,path));
     image_free(&crop);
     DestroyWindow(overlay);
+    if(c&&soundCapture)lc_sound_play(LC_SHUTTER);
     if(!c||!s)error_text(!c&&!s?tr(L"无法复制或保存截图。",L"Could not copy or save the screenshot."):
       !c?tr(L"无法访问剪贴板。",L"Could not access the clipboard."):tr(L"无法写入截图目录，请检查保存路径。",L"Could not save the screenshot. Check the output folder."));
 }
@@ -292,10 +371,10 @@ static POINT textOrigin;
 static WNDPROC textBase;
 static const WCHAR *keys[] = {L"F1",L"F2",L"Ctrl+A"};
 static const unsigned keyCodes[]={VK_F1,VK_F2,'A'}, keyModifiers[]={0,0,MOD_CONTROL};
-static const unsigned actionCount=9;
+static const unsigned actionCount=ACTION_COUNT;
 static const WCHAR *labels[][2]={
-    {L"画笔",L"Pen"},{L"箭头",L"Arrow"},{L"矩形",L"Box"},{L"文字",L"Text"},
-    {L"复制",L"Copy"},{L"保存",L"Save"},{L"长截图",L"Long shot"},{L"录屏",L"Record"},{L"取消",L"Cancel"}
+    {L"画笔",L"Pen"},{L"箭头",L"Arrow"},{L"矩形",L"Box"},{L"圆圈",L"Oval"},{L"文字",L"Text"},
+    {L"撤销",L"Undo"},{L"复制",L"Copy"},{L"保存",L"Save"},{L"长截图",L"Long shot"},{L"录屏",L"Record"},{L"取消",L"Cancel"}
 };
 
 static HBRUSH fill(COLORREF c){return CreateSolidBrush(c);}
@@ -310,10 +389,11 @@ static void dim_rect(HDC dc,HDC dark,RECT r){
 static void draw_ink(HDC dc,int action,POINT a,POINT b){
     HPEN pen=CreatePen(PS_SOLID,3,ink);
     HGDIOBJ prior=SelectObject(dc,pen);
-    if(action==BOX){
+    if(action==BOX||action==ELLIPSE){
         HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(NULL_BRUSH));
         RECT r=rect_from(a,b);
-        Rectangle(dc,r.left,r.top,r.right,r.bottom);
+        if(action==ELLIPSE)Ellipse(dc,r.left,r.top,r.right,r.bottom);
+        else Rectangle(dc,r.left,r.top,r.right,r.bottom);
         SelectObject(dc,oldBrush);
     }else{
         MoveToEx(dc,a.x,a.y,NULL);LineTo(dc,b.x,b.y);
@@ -336,6 +416,7 @@ static void commit_text(void){
     DestroyWindow(textBox);
     textBox=NULL;
     if(buffer[0]){
+        mark_undo();
         int index=SaveDC(frozenDc);
         if(index){
             IntersectClipRect(frozenDc,selection.left,selection.top,selection.right,selection.bottom);
@@ -374,27 +455,109 @@ static LcOutlineRect capture_rect(RECT r){
 static RECT screen_rect(LcOutlineRect r){
     return (RECT){r.left,r.top,r.right,r.bottom};
 }
+static void glass(HDC dc,RECT r) {
+    if(!has_area(r))return;
+    const int w=width(r),h=height(r);
+    HDC small=CreateCompatibleDC(dc), tint=CreateCompatibleDC(dc);
+    HBITMAP pixels=small?CreateCompatibleBitmap(dc,max(1,w/12),max(1,h/10)):NULL;
+    HBITMAP tone=tint?CreateCompatibleBitmap(dc,1,1):NULL;
+    HRGN clip=CreateRoundRectRgn(r.left,r.top,r.right+1,r.bottom+1,16,16);
+    int saved=SaveDC(dc);
+    if(saved&&clip)ExtSelectClipRgn(dc,clip,RGN_AND);
+    if(saved&&pixels&&tone){
+        HGDIOBJ old=SelectObject(small,pixels),old2=SelectObject(tint,tone);
+        SetStretchBltMode(small,HALFTONE);SetBrushOrgEx(small,0,0,NULL);
+        SetStretchBltMode(dc,HALFTONE);SetBrushOrgEx(dc,0,0,NULL);
+        StretchBlt(small,0,0,max(1,w/12),max(1,h/10),frozenDc,r.left,r.top,w,h,SRCCOPY);
+        StretchBlt(dc,r.left,r.top,w,h,small,0,0,max(1,w/12),max(1,h/10),SRCCOPY);
+        SetPixelV(tint,0,0,RGB(18,25,36));
+        BLENDFUNCTION blend={AC_SRC_OVER,0,175,0};
+        AlphaBlend(dc,r.left,r.top,w,h,tint,0,0,1,1,blend);
+        SelectObject(small,old);SelectObject(tint,old2);
+    }else paint_fill(dc,r,RGB(28,34,43));
+    if(saved)RestoreDC(dc,saved);
+    if(clip){
+        HBRUSH border=fill(RGB(112,127,145));
+        FrameRgn(dc,clip,border,1,1);DeleteObject(border);DeleteObject(clip);
+    }
+    if(pixels)DeleteObject(pixels);
+    if(tone)DeleteObject(tone);
+    if(small)DeleteDC(small);
+    if(tint)DeleteDC(tint);
+}
+static void color_sample(POINT p,int target){
+    if(target==1){
+        hue=lc_unit((double)(p.x-spectrum.left)/max(1,width(spectrum)-1));
+        saturation=lc_unit((double)(spectrum.bottom-1-p.y)/max(1,height(spectrum)-1));
+    }else if(target==2){
+        value=lc_unit((double)(p.x-brightness.left)/max(1,width(brightness)-1));
+    }
+    ink=lc_hsv(hue,saturation,value);quickSelected=-1;
+}
+static void color_circle(HDC dc,RECT r,COLORREF color,BOOL chosen){
+    int cx=(r.left+r.right)/2,cy=(r.top+r.bottom)/2;
+    HBRUSH brush=fill(color);
+    HPEN pen=CreatePen(PS_SOLID,chosen?2:1,chosen?RGB(255,255,255):RGB(120,130,145));
+    HGDIOBJ oldBrush=SelectObject(dc,brush),oldPen=SelectObject(dc,pen);
+    Ellipse(dc,cx-8,cy-8,cx+9,cy+9);
+    SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(brush);DeleteObject(pen);
+}
 static void layout_toolbar(void){
-    toolbar=(RECT){0};
+    toolbar=colorRow=moreColor=spectrumPanel=spectrum=brightness=(RECT){0};
     for(unsigned i=0;i<actionCount;i++)actions[i]=(RECT){0};
-    if(selectionMode==LC_CAPTURE_LONG||!has_area(selection)||(selecting&&!annotating))return;
-    POINT fromScreen={selection.left+virtualScreen.left,selection.bottom+virtualScreen.top-1};
+    if(selectionMode==LC_CAPTURE_LONG||recordSelection||!has_area(selection)||(selecting&&!annotating))return;
+    POINT fromScreen={selection.right-1+virtualScreen.left,selection.bottom+virtualScreen.top-1};
     MONITORINFO mi={.cbSize=sizeof mi};
-    GetMonitorInfoW(MonitorFromPoint(fromScreen,MONITOR_DEFAULTTONEAREST),&mi);
+    if(!GetMonitorInfoW(MonitorFromPoint(fromScreen,MONITOR_DEFAULTTONEAREST),&mi))return;
     RECT usable=mi.rcMonitor;
     OffsetRect(&usable,-virtualScreen.left,-virtualScreen.top);
-    int w=min(576,width(usable)-16), h=36, pill=width(usable)>560?7:4;
-    if(w<150)return;
-    int x=max(usable.left+8,min(selection.left,usable.right-8-w));
+    const int w=min(655,width(usable)-16),h=36,pill=7,colors=28;
+    if(w<180)return;
+    int x=max(usable.left+8,min(selection.right-w,usable.right-8-w));
     int y=selection.bottom+7;
-    if(y+h>usable.bottom-6)y=selection.top-h-7;
+    if(y+h+colors>usable.bottom-6)y=selection.top-h-colors-7;
     if(y<usable.top+6)y=usable.top+6;
-    toolbar=(RECT){x,y,x+w,y+h};
+    toolbar=(RECT){x,y,x+w,y+h+colors};
     for(unsigned i=0;i<actionCount;i++){
         int l=x+pill+(w-2*pill)*(int)i/(int)actionCount;
         int r=x+pill+(w-2*pill)*(int)(i+1)/(int)actionCount;
         actions[i]=(RECT){l,y+4,r,y+h-4};
     }
+    colorRow=(RECT){x+w-185,y+h,x+w-8,y+h+colors-3};
+    for(int i=0;i<4;i++)swatches[i]=(RECT){colorRow.left+i*26,colorRow.top,colorRow.left+(i+1)*26,colorRow.bottom};
+    moreColor=(RECT){colorRow.left+104,colorRow.top,colorRow.right,colorRow.bottom};
+    if(paletteOpen){
+        const int pw=min(w,202),ph=117;
+        int t=toolbar.bottom+5;
+        if(t+ph>usable.bottom-6)t=toolbar.top-ph-5;
+        if(t<usable.top+6)t=min(max(toolbar.bottom+5,usable.top+6),usable.bottom-6-ph);
+        int l=x+w-pw;
+        spectrumPanel=(RECT){l,t,l+pw,t+ph};
+        spectrum=(RECT){l+9,t+8,l+pw-9,t+83};
+        brightness=(RECT){l+9,t+94,l+pw-9,t+109};
+    }
+}
+static void draw_palette(HDC dc){
+    if(!has_area(colorRow))return;
+    for(int i=0;i<4;i++)color_circle(dc,swatches[i],quickColors[i],quickSelected==i);
+    RECT name=moreColor;
+    if(quickSelected<0){RECT dot=name;dot.right=dot.left+20;color_circle(dc,dot,ink,TRUE);name.left+=20;}
+    DrawTextW(dc,tr(L"更多颜色",L"More colors"),-1,&name,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+    if(!has_area(spectrumPanel))return;
+    glass(dc,spectrumPanel);
+    /* Small tiles approximate a continuous surface without a window or heavyweight renderer. */
+    for(int y=spectrum.top;y<spectrum.bottom;y+=3)
+        for(int x=spectrum.left;x<spectrum.right;x+=3)
+            paint_fill(dc,(RECT){x,y,min(x+3,spectrum.right),min(y+3,spectrum.bottom)},
+                lc_hsv((double)(x-spectrum.left)/max(1,width(spectrum)-3),
+                       1.0-(double)(y-spectrum.top)/max(1,height(spectrum)-3),value));
+    for(int x=brightness.left;x<brightness.right;x+=3)
+        paint_fill(dc,(RECT){x,brightness.top,min(x+3,brightness.right),brightness.bottom},
+                   lc_hsv(hue,saturation,(double)(x-brightness.left)/max(1,width(brightness)-3)));
+    int sx=spectrum.left+(int)(hue*(width(spectrum)-1)),sy=spectrum.top+(int)((1-saturation)*(height(spectrum)-1));
+    int bx=brightness.left+(int)(value*(width(brightness)-1));
+    paint_frame(dc,(RECT){sx-4,sy-4,sx+5,sy+5},RGB(255,255,255));
+    paint_frame(dc,(RECT){bx-2,brightness.top-1,bx+3,brightness.bottom+1},RGB(255,255,255));
 }
 static void draw_selection_mode(HDC dc){
     modeToggle=(RECT){0};
@@ -403,6 +566,11 @@ static void draw_selection_mode(HDC dc){
     const int right=modeMonitor.right-12;
     if(right-x<100)return;
     modeToggle=(RECT){x,y,min(x+145,right),y+h};
+    if(recordSelection){
+        glass(dc,modeToggle);RECT rec=modeToggle;
+        DrawTextW(dc,tr(L"录屏 · 选窗口或区域",L"Record · select area"),-1,&rec,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+        return;
+    }
     paint_fill(dc,modeToggle,selectionMode==LC_CAPTURE_LONG?RGB(48,88,120):RGB(28,34,43));
     paint_frame(dc,modeToggle,RGB(75,93,110));
     RECT label=modeToggle;
@@ -413,7 +581,7 @@ static void draw_selection_mode(HDC dc){
     if(!has_area(hint)||hint.bottom>modeMonitor.bottom)return;
     if(selectionMode!=LC_CAPTURE_LONG&&has_area(selection))return;
     WCHAR const *instruction=selectionMode==LC_CAPTURE_LONG?
-        tr(L"点窗口或拖框 → 滚动原页面 → Enter 保存 · Esc 取消",L"Click a window or drag a box, scroll the original page, then Enter to save · Esc to cancel"):
+        tr(L"点窗口或拖框 → 滚动原页面 → Enter 完成 · Esc 取消",L"Click a window or drag a box, scroll the original page, then Enter to finish · Esc to cancel"):
         tr(L"点击窗口或拖动选区 · Enter 确认 · Esc 取消 · F 全屏",L"Click a window or drag a box · Enter confirm · Esc cancel · F full display");
     hint.right=min(hint.right,hint.left+610);
     paint_fill(dc,hint,RGB(28,34,43));
@@ -440,7 +608,7 @@ static void draw_overlay(HWND w){
         }
         DeleteDC(dark);
     }
-    if(annotating&&(tool==ARROW||tool==BOX)){
+    if(annotating&&(tool==ARROW||tool==BOX||tool==ELLIPSE)){
         int s=SaveDC(dc);
         if(s){IntersectClipRect(dc,selection.left,selection.top,selection.right,selection.bottom);
         draw_ink(dc,tool,anchor,current);RestoreDC(dc,s);}
@@ -454,12 +622,15 @@ static void draw_overlay(HWND w){
     HGDIOBJ origFont=SelectObject(dc,font);
     SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(245,248,252));
     if(has_area(toolbar)){
-        paint_fill(dc,toolbar,RGB(28,34,43));paint_frame(dc,toolbar,RGB(75,93,110));
+        glass(dc,toolbar);
         for(unsigned i=0;i<actionCount;i++){
-            if(i<4&&tool==(int)i+1)paint_fill(dc,actions[i],RGB(48,88,120));
+            if(i<=ACT_TEXT&&tool==(int)i+1)paint_fill(dc,actions[i],RGB(48,88,120));
             RECT area=actions[i];
-            DrawTextW(dc,tr(labels[i][0],labels[i][1]),-1,&area,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            if(i==ACT_UNDO&&!undoCount)SetTextColor(dc,RGB(160,172,190));
+            DrawTextW(dc,tr(labels[i][0],labels[i][1]),-1,&area,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+            if(i==ACT_UNDO&&!undoCount)SetTextColor(dc,RGB(245,248,252));
         }
+        draw_palette(dc);
     }
     draw_selection_mode(dc);
     SelectObject(dc,origFont);
@@ -503,6 +674,8 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
     case WM_SETCURSOR:SetCursor(LoadCursor(NULL,IDC_CROSS));return TRUE;
     case WM_KEYDOWN:
         if(wp==VK_ESCAPE||wp==VK_RETURN){
+            if(paletteOpen){paletteOpen=FALSE;colorDrag=0;if(GetCapture()==w)ReleaseCapture();InvalidateRect(w,NULL,FALSE);return 0;}
+            if(recordSelection&&wp==VK_RETURN&&!selecting){selected_action(start_recording);return 0;}
             RECT target=has_area(selection)?selection:hover;
             enum LcCaptureAction action=lc_selection_key(selectionMode,
                 wp==VK_ESCAPE?LC_CAPTURE_ESCAPE:LC_CAPTURE_RETURN,selecting||annotating,capture_rect(target));
@@ -511,8 +684,9 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
             else if(action==LC_CAPTURE_SAVE_SCREENSHOT)confirm_overlay(TRUE,saveWithCopy);
             return 0;
         }
+        if(wp=='Z'&&(GetKeyState(VK_CONTROL)&0x8000)&&!selecting&&!annotating){undo_mark();return 0;}
         if(wp=='R'&&!selecting&&!annotating){selected_action(start_recording);return 0;}
-        if(wp=='L'&&!selecting&&!annotating){choose_long_mode(w);return 0;}
+        if(wp=='L'&&!selecting&&!annotating){recordSelection=FALSE;choose_long_mode(w);return 0;}
         if(wp=='F'&&!selecting&&!annotating){
             POINT p;
             GetCursorPos(&p);
@@ -521,7 +695,8 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
             GetMonitorInfoW(MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST),&mi);r=mi.rcMonitor;
             OffsetRect(&r,-virtualScreen.left,-virtualScreen.top);IntersectRect(&selection,&r,&f);
             selectedWindow=NULL;
-            if(lc_selection_released(selectionMode,capture_rect(selection))==LC_CAPTURE_START_LONG)
+            if(recordSelection&&has_area(selection))selected_action(start_recording);
+            else if(lc_selection_released(selectionMode,capture_rect(selection))==LC_CAPTURE_START_LONG)
                 selected_action(start_long);
             if(IsWindow(w))InvalidateRect(w,NULL,FALSE);
             return 0;
@@ -529,6 +704,7 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
     case WM_MOUSEMOVE:{
         POINT p=mouse_at(lp);
         current=p;
+        if(colorDrag){color_sample(p,colorDrag);InvalidateRect(w,NULL,FALSE);return 0;}
         if(annotating){
             if(tool==PEN){
                 int s=SaveDC(frozenDc);
@@ -540,12 +716,30 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
             dragged=lc_selection_is_drag(anchor.x,anchor.y,p.x,p.y,dragged);
             if(dragged)selection=rect_from(anchor,p);
         } else if(!has_area(selection))hover=find_hover(p,&hoverWindow);
+        else return 0;
         InvalidateRect(w,NULL,FALSE);
         return 0;}
     case WM_LBUTTONDOWN:{
         POINT p=mouse_at(lp);
         commit_text();
-        if(has_area(modeToggle)&&PtInRect(&modeToggle,p)){
+        if(paletteOpen&&PtInRect(&spectrumPanel,p)){
+            if(PtInRect(&spectrum,p))colorDrag=1;
+            else if(PtInRect(&brightness,p))colorDrag=2;
+            if(colorDrag){color_sample(p,colorDrag);SetCapture(w);InvalidateRect(w,NULL,FALSE);}
+            return 0;
+        }
+        if(has_area(colorRow)&&PtInRect(&colorRow,p)){
+            if(PtInRect(&moreColor,p))paletteOpen=!paletteOpen;
+            else for(int i=0;i<4;i++)if(PtInRect(&swatches[i],p)){
+                ink=quickColors[i];quickSelected=i;paletteOpen=FALSE;
+                const double presetH[]={0,.595,.42,.13};
+                const double presetS[]={.65,.77,.76,.77},presetV[]={.98,.99,.76,.98};
+                hue=presetH[i];saturation=presetS[i];value=presetV[i];break;
+            }
+            InvalidateRect(w,NULL,FALSE);return 0;
+        }
+        if(paletteOpen){paletteOpen=FALSE;InvalidateRect(w,NULL,FALSE);return 0;}
+        if(!recordSelection&&has_area(modeToggle)&&PtInRect(&modeToggle,p)){
             if(selectionMode==LC_CAPTURE_LONG){
                 selectionMode=LC_CAPTURE_SCREENSHOT;
                 InvalidateRect(w,NULL,FALSE);
@@ -554,12 +748,13 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
         }
         if(has_area(toolbar)&&PtInRect(&toolbar,p)){
             for(unsigned i=0;i<actionCount;i++)if(PtInRect(&actions[i],p)){
-                if(i<4)tool=tool==(int)i+1?NONE:(int)i+1;
-                else if(i==4)confirm_overlay(TRUE,FALSE);
-                else if(i==5)confirm_overlay(FALSE,TRUE);
-                else if(i==6)choose_long_mode(w);
-                else if(i==7)selected_action(start_recording);
-                else if(i==8)DestroyWindow(w);
+                if(i<=ACT_TEXT)tool=tool==(int)i+1?NONE:(int)i+1;
+                else if(i==ACT_UNDO)undo_mark();
+                else if(i==ACT_COPY)confirm_overlay(TRUE,FALSE);
+                else if(i==ACT_SAVE)confirm_overlay(TRUE,TRUE);
+                else if(i==ACT_LONG)choose_long_mode(w);
+                else if(i==ACT_RECORD)selected_action(start_recording);
+                else if(i==ACT_CANCEL)DestroyWindow(w);
                 if(IsWindow(w))InvalidateRect(w,NULL,FALSE);
                 break;
             }
@@ -567,9 +762,10 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
         }
         if(tool&&PtInRect(&selection,p)){
             if(tool==TEXT)begin_text(p);
-            else{anchor=current=lastInk=p;annotating=TRUE;SetCapture(w);}
+            else{if(tool==PEN)mark_undo();anchor=current=lastInk=p;annotating=TRUE;SetCapture(w);}
             return 0;
         }
+        while(undoCount)undo_mark();
         tool=NONE;
         anchor=current=p;selecting=TRUE;dragged=FALSE;
         selection=(RECT){0};selectedWindow=NULL;hover=find_hover(p,&hoverWindow);SetCapture(w);
@@ -577,8 +773,10 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
         return 0;}
     case WM_LBUTTONUP:{
         POINT p=mouse_at(lp);
+        if(colorDrag){color_sample(p,colorDrag);colorDrag=0;ReleaseCapture();InvalidateRect(w,NULL,FALSE);return 0;}
         if(annotating){
             if(tool!=PEN){
+                mark_undo();
                 int s=SaveDC(frozenDc);
                 if(s){IntersectClipRect(frozenDc,selection.left,selection.top,selection.right,selection.bottom);
                     draw_ink(frozenDc,tool,anchor,p);RestoreDC(frozenDc,s);}
@@ -592,12 +790,14 @@ static LRESULT CALLBACK overlay_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
             LcOutlineRect resolved=lc_selection_resolve(anchor.x,anchor.y,p.x,p.y,dragged,capture_rect(snap));
             selection=lc_selection_has_area(resolved)?screen_rect(resolved):(RECT){0};
             ReleaseCapture();
-            if(lc_selection_released(selectionMode,resolved)==LC_CAPTURE_START_LONG)
+            if(recordSelection&&has_area(selection))selected_action(start_recording);
+            else if(lc_selection_released(selectionMode,resolved)==LC_CAPTURE_START_LONG)
                 selected_action(start_long);
         }
         if(IsWindow(w))InvalidateRect(w,NULL,FALSE);
         return 0;}
     case WM_CAPTURECHANGED:
+        colorDrag=0;
         if(selecting){selecting=FALSE;selection=(RECT){0};selectedWindow=NULL;}
         annotating=FALSE;
         InvalidateRect(w,NULL,FALSE);return 0;
@@ -734,13 +934,25 @@ static void close_settings(void) {
 }
 
 static LRESULT CALLBACK main_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
-    enum { SETTINGS_PAUSE=18, SETTINGS_GITHUB=19, SETTINGS_X=20, SETTINGS_VIDEO_EDGE=21, SETTINGS_VIDEO_FPS=22, SETTINGS_VIDEO_SYSTEM=23, SETTINGS_VIDEO_MIC=24, SETTINGS_SUPPORT=25 };
+    enum { SETTINGS_PAUSE=18, SETTINGS_GITHUB=19, SETTINGS_X=20, SETTINGS_VIDEO_EDGE=21, SETTINGS_VIDEO_FPS=22, SETTINGS_VIDEO_SYSTEM=23, SETTINGS_VIDEO_MIC=24, SETTINGS_SUPPORT=25, SETTINGS_LONG=26, SETTINGS_RECORD=27, SETTINGS_SHUTTER=28, SETTINGS_CLIP_SOUND=29 };
     switch(m){
-    case WM_CREATE:
-        control(w,L"STATIC",tr(L"轻截  ·  LightCapture",L"LightCapture"),0,20,20,350,24,0);
-        control(w,L"STATIC",tr(L"原生、轻量的截图与录屏工具",L"Native, lightweight screen capture"),0,20,48,440,20,0);
+    case WM_ERASEBKGND:{
+        HDC dc=(HDC)wp;RECT r;GetClientRect(w,&r);
+        paint_fill(dc,r,RGB(247,249,252));
+        UINT dpi=GetDpiForWindow(w);
+        r.bottom=MulDiv(72,dpi,96);paint_fill(dc,r,RGB(232,241,254));
+        return 1;}
+    case WM_CTLCOLORSTATIC:{
+        HDC dc=(HDC)wp;SetTextColor(dc,RGB(30,42,60));SetBkMode(dc,TRANSPARENT);
+        return (LRESULT)GetStockObject(HOLLOW_BRUSH);}
+    case WM_CREATE:{
+        HWND title=control(w,L"STATIC",tr(L"轻截",L"LightCapture"),0,20,15,420,30,0);
+        if(title&&titleFont)SendMessageW(title,WM_SETFONT,(WPARAM)titleFont,TRUE);
+        control(w,L"STATIC",tr(L"轻量截图和录屏  ·  Windows 0.2.19 预览",L"Lightweight screen capture  ·  Windows 0.2.19 preview"),0,20,49,430,19,0);
         captureButton=control(w,L"BUTTON",lc_video_active()?tr(L"停止并保存录屏",L"Stop and save recording"):
-          tr(L"开始截图",L"Start capture"),WS_TABSTOP|BS_PUSHBUTTON,20,83,146,32,SETTINGS_CAPTURE);
+          tr(L"截图",L"Screenshot"),WS_TABSTOP|BS_PUSHBUTTON,20,83,146,32,SETTINGS_CAPTURE);
+        control(w,L"BUTTON",tr(L"长截图",L"Long screenshot"),WS_TABSTOP|BS_PUSHBUTTON,173,83,141,32,SETTINGS_LONG);
+        control(w,L"BUTTON",tr(L"录屏",L"Record"),WS_TABSTOP|BS_PUSHBUTTON,321,83,131,32,SETTINGS_RECORD);
         control(w,L"STATIC",tr(L"全局快捷键",L"Global shortcut"),0,20,137,140,25,0);
         hotChooser=control(w,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,170,131,88,120,SETTINGS_KEY);
         for(unsigned i=0;i<sizeof keys/sizeof keys[0];i++)SendMessageW(hotChooser,CB_ADDSTRING,0,(LPARAM)keys[i]);
@@ -748,7 +960,7 @@ static LRESULT CALLBACK main_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
         control(w,L"BUTTON",tr(L"应用",L"Apply"),WS_TABSTOP|BS_PUSHBUTTON,268,130,69,29,SETTINGS_APPLY_KEY);
         control(w,L"BUTTON",tr(L"暂停 / 恢复",L"Pause / Resume"),WS_TABSTOP|BS_PUSHBUTTON,347,130,105,29,SETTINGS_PAUSE);
         keyStatus=control(w,L"STATIC",L"",0,20,172,390,20,0);
-        modeCheck=control(w,L"BUTTON",tr(L"Enter 复制时同时保存（关闭则仅复制）",L"Enter copies and saves (off: copy only)"),
+        modeCheck=control(w,L"BUTTON",tr(L"截图和长截图同时保存到文件夹",L"Also save screenshots and long screenshots to folder"),
           WS_TABSTOP|BS_AUTOCHECKBOX,20,207,430,23,SETTINGS_SAVE);
         SendMessageW(modeCheck,BM_SETCHECK,saveWithCopy?BST_CHECKED:BST_UNCHECKED,0);
         HWND loginButton=control(w,L"BUTTON",tr(L"登录后隐藏启动（不弹主窗口）",L"Start hidden when signing in"),
@@ -772,14 +984,26 @@ static LRESULT CALLBACK main_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
         HWND mic=control(w,L"BUTTON",tr(L"录麦克风",L"Microphone"),WS_TABSTOP|BS_AUTOCHECKBOX,215,447,205,23,SETTINGS_VIDEO_MIC);
         SendMessageW(sys,BM_SETCHECK,videoSystem?BST_CHECKED:BST_UNCHECKED,0);
         SendMessageW(mic,BM_SETCHECK,videoMic?BST_CHECKED:BST_UNCHECKED,0);
-        control(w,L"BUTTON",L"GitHub",WS_TABSTOP|BS_PUSHBUTTON,20,500,95,31,SETTINGS_GITHUB);
-        control(w,L"BUTTON",L"X",WS_TABSTOP|BS_PUSHBUTTON,125,500,58,31,SETTINGS_X);
-        control(w,L"BUTTON",tr(L"打赏作者",L"Support author"),WS_TABSTOP|BS_PUSHBUTTON,193,500,103,31,SETTINGS_SUPPORT);
-        control(w,L"BUTTON",tr(L"退出轻截",L"Quit LightCapture"),WS_TABSTOP|BS_PUSHBUTTON,305,500,147,31,SETTINGS_QUIT);
-        return 0;
+        HWND snap=control(w,L"BUTTON",tr(L"截图快门声",L"Shutter sound"),WS_TABSTOP|BS_AUTOCHECKBOX,20,490,180,24,SETTINGS_SHUTTER);
+        HWND clip=control(w,L"BUTTON",tr(L"复制与粘贴提示音",L"Copy/paste shortcut sounds"),WS_TABSTOP|BS_AUTOCHECKBOX,215,490,235,24,SETTINGS_CLIP_SOUND);
+        SendMessageW(snap,BM_SETCHECK,soundCapture?BST_CHECKED:BST_UNCHECKED,0);
+        SendMessageW(clip,BM_SETCHECK,soundClipboard?BST_CHECKED:BST_UNCHECKED,0);
+        control(w,L"BUTTON",L"GitHub",WS_TABSTOP|BS_PUSHBUTTON,20,544,95,31,SETTINGS_GITHUB);
+        control(w,L"BUTTON",L"X",WS_TABSTOP|BS_PUSHBUTTON,125,544,58,31,SETTINGS_X);
+        control(w,L"BUTTON",tr(L"打赏作者",L"Support author"),WS_TABSTOP|BS_PUSHBUTTON,193,544,103,31,SETTINGS_SUPPORT);
+        control(w,L"BUTTON",tr(L"退出轻截",L"Quit LightCapture"),WS_TABSTOP|BS_PUSHBUTTON,305,544,147,31,SETTINGS_QUIT);
+        return 0;}
     case WM_COMMAND:
         switch(LOWORD(wp)){
         case SETTINGS_CAPTURE:begin_capture();break;
+        case SETTINGS_LONG:
+        case SETTINGS_RECORD:{
+            const BOOL record=LOWORD(wp)==SETTINGS_RECORD;
+            if(lc_video_active()){if(record)stop_recording();break;}
+            if(IsWindow(longControl)||IsWindow(overlay))break;
+            begin_capture();
+            if(IsWindow(overlay)){recordSelection=record;if(!record)selectionMode=LC_CAPTURE_LONG;InvalidateRect(overlay,NULL,FALSE);}
+            break;}
         case SETTINGS_VIDEO_EDGE:
         case SETTINGS_VIDEO_FPS:
             if(HIWORD(wp)==CBN_SELCHANGE){
@@ -793,6 +1017,19 @@ static LRESULT CALLBACK main_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
                 }
             }
             break;
+        case SETTINGS_SHUTTER:
+        case SETTINGS_CLIP_SOUND:{
+            BOOL shutter=LOWORD(wp)==SETTINGS_SHUTTER;
+            BOOL *target=shutter?&soundCapture:&soundClipboard;
+            DWORD now=SendMessageW((HWND)lp,BM_GETCHECK,0,0)==BST_CHECKED;
+            BOOL applied=shutter||set_clipboard_observer(now!=0);
+            if(applied&&put_setting(shutter?L"ScreenshotSound":L"ClipboardSounds",REG_DWORD,&now,sizeof now))*target=(BOOL)now;
+            else {
+                if(!shutter)set_clipboard_observer(*target);
+                SendMessageW((HWND)lp,BM_SETCHECK,*target?BST_CHECKED:BST_UNCHECKED,0);
+                error_text(tr(L"无法启用声音设置。",L"Could not apply sound settings."));
+            }
+            break;}
         case SETTINGS_VIDEO_SYSTEM:
         case SETTINGS_VIDEO_MIC:{
             BOOL sys=LOWORD(wp)==SETTINGS_VIDEO_SYSTEM;
@@ -848,7 +1085,7 @@ static BOOL show_settings(void) {
     if(!mainWindow){
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         UINT dpi=GetDpiForSystem();
-        RECT size={0,0,MulDiv(472,dpi,96),MulDiv(555,dpi,96)};
+        RECT size={0,0,MulDiv(472,dpi,96),MulDiv(599,dpi,96)};
         AdjustWindowRectExForDpi(&size,style,FALSE,WS_EX_APPWINDOW,dpi);
         mainWindow=CreateWindowExW(WS_EX_APPWINDOW,WCLS,tr(L"轻截",L"LightCapture"),style,
           CW_USEDEFAULT,CW_USEDEFAULT,width(size),height(size),NULL,NULL,instance,NULL);
@@ -868,11 +1105,15 @@ static LRESULT CALLBACK dispatch_proc(HWND w,UINT m,WPARAM wp,LPARAM lp) {
         if(wp==2&&lc_video_finished())stop_recording();
         return 0;
     case WM_HOTKEY:if(wp==HOTKEY)begin_capture();return 0;
+    case CLIPBOARD_FEEDBACK:
+        if(soundClipboard&&(wp==LC_COPY||wp==LC_PASTE))lc_sound_play((enum LcSound)wp);
+        return 0;
     case REOPEN:
         if(!show_settings())error_text(tr(L"无法打开设置。",L"Could not open settings."));
         return 0;
     case WM_CLOSE:return 0;
     case WM_DESTROY:
+        set_clipboard_observer(FALSE);lc_sound_stop();
         if(hotRegistered)UnregisterHotKey(w,HOTKEY);
         PostQuitMessage(0);return 0;
     }
@@ -914,6 +1155,10 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE unused,PWSTR cmd,int show) {
     font=CreateFontW(-MulDiv(14,GetDpiForSystem(),96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
       OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     if(!font)font=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    titleFont=CreateFontW(-MulDiv(25,GetDpiForSystem(),96),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+      OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    if(read_setting(L"ScreenshotSound",RRF_RT_REG_DWORD,&stored,sizeof stored))soundCapture=stored!=0;
+    if(read_setting(L"ClipboardSounds",RRF_RT_REG_DWORD,&stored,sizeof stored))soundClipboard=stored!=0;
     HICON icon=LoadIconW(instance,MAKEINTRESOURCEW(101));
     WNDCLASSEXW mainClass={.cbSize=sizeof(mainClass),.lpfnWndProc=main_proc,.hInstance=h,.hIcon=icon,
         .hCursor=LoadCursor(NULL,IDC_ARROW),.hbrBackground=(HBRUSH)(COLOR_WINDOW+1),.lpszClassName=WCLS,.hIconSm=icon};
@@ -928,6 +1173,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE unused,PWSTR cmd,int show) {
         0,0,0,0,NULL,NULL,h,NULL);
     if(!dispatchWindow)goto shutdown;
     hotRegistered=bind_hotkey(hotMods,hotKey);
+    if(soundClipboard&&!set_clipboard_observer(TRUE))soundClipboard=FALSE;
     if(wcscmp(cmd,L"--background")!=0&&!show_settings()){
         DestroyWindow(dispatchWindow);
         goto shutdown;
@@ -940,6 +1186,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE unused,PWSTR cmd,int show) {
     }
     exitCode=result==0?(int)m.wParam:1;
 shutdown:
+    if(titleFont)DeleteObject(titleFont);
     DeleteObject(font);
     CoUninitialize();
     CloseHandle(one);
@@ -950,10 +1197,10 @@ static void *longStitch;
 static Image longFrame;
 static RECT longRegion;
 static HWND longOutline[4];
-static BOOL longEnterHotkey,longEscHotkey,longAtLimit,longSaving,longSawUnmatchedFrame;
+static BOOL longEnterHotkey,longEscHotkey,longAtLimit,longSaving,longSawUnmatchedFrame,longCleanEdges;
 static const WCHAR longClass[]=L"LightCaptureWindows.LongControl.v1";
 static const WCHAR longOutlineClass[]=L"LightCaptureWindows.LongOutline.v1";
-extern void *lc_stitch_new(void);
+extern void *lc_stitch_new(int snapped);
 extern void lc_stitch_free(void *);
 extern int lc_stitch_add(void *,const uint8_t *,int,int);
 extern const uint8_t *lc_stitch_view(void *,int *,int *);
@@ -996,7 +1243,7 @@ static void clear_long(void){
         longOutline[i]=NULL;
     }
     if(longStitch)lc_stitch_free(longStitch);
-    longStitch=NULL;longAtLimit=longSaving=longSawUnmatchedFrame=FALSE;
+    longStitch=NULL;longAtLimit=longSaving=longSawUnmatchedFrame=longCleanEdges=FALSE;
     image_free(&longFrame);
 }
 static void finish_long(BOOL save){
@@ -1017,13 +1264,18 @@ static void finish_long(BOOL save){
                     L"No new page content was captured. No long screenshot was saved. Select the area again and scroll the original page down before pressing Enter."));
             return;
         }
+        if(longCleanEdges)lc_remove_overlay_thumb(out.pixels,out.width,out.height);
+        BOOL copied=copy_dib(&out);
         WCHAR path[MAX_PATH]={0};
-        if(!output_named(path,MAX_PATH,FALSE,L"Long Screenshots",L"png")||!write_png_atomic(&out,path)){
+        BOOL saved=copied&&(!saveWithCopy||(output_named(path,MAX_PATH,FALSE,L"Long Screenshots",L"png")&&write_png_atomic(&out,path)));
+        if(!copied||!saved){
             // Don't consume the dialog's keyboard or sample it into a screenshot.
             longSaving=TRUE;
             KillTimer(longControl,LONG_TIMER);
             unbind_long_keys(longControl);
-            error_text(tr(L"长截图保存失败。可更改目录后重试，当前内容不会丢失。",L"Could not save long screenshot. Change the folder and retry; capture retained."));
+            error_text(copied?
+                tr(L"长截图已复制，但保存失败。可更改目录后重试。",L"Long screenshot copied, but could not save. Change the folder and retry.") :
+                tr(L"无法写入剪贴板。请按回车重试，当前内容不会丢失。",L"Could not access the clipboard. Press Enter to retry; capture retained."));
             longSaving=FALSE;
             if(!bind_long_keys(longControl)){
                 DestroyWindow(longControl);
@@ -1031,6 +1283,7 @@ static void finish_long(BOOL save){
             }else longAtLimit=TRUE; // Retain the already captured image unchanged for retry.
             return;
         }
+        if(soundCapture)lc_sound_play(LC_SHUTTER);
     }
     DestroyWindow(longControl);
 }
@@ -1100,7 +1353,11 @@ static void start_long(RECT r){
     }
     // The controller is hidden for the entire session; only the crop outline is visible.
     longRegion=r;
-    longStitch=lc_stitch_new();
+    WCHAR className[64]={0};
+    const BOOL snapped=IsWindow(selectedWindow);
+    if(snapped)GetClassNameW(selectedWindow,className,64);
+    longCleanEdges=snapped&&!wcscmp(className,L"Chrome_WidgetWin_1");
+    longStitch=lc_stitch_new(snapped);
     if(!longStitch||!image_allocate(&longFrame,width(r),height(r))){
         DestroyWindow(longControl);error_text(tr(L"无法开始长截图。",L"Could not start the long screenshot."));return;
     }

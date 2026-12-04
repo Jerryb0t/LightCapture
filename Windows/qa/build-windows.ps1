@@ -26,7 +26,7 @@ try {
     $target = 'x86_64-windows-gnu'
     $strict = @('-target',$target,'-O2','-Wall','-Wextra','-Werror')
     $obj = @()
-    foreach ($part in @('main','lightcapture_video','support')) {
+    foreach ($part in @('main','lightcapture_video','support','feedback')) {
         $path = Join-Path $Output "$part.o"
         Invoke-Zig (@('cc') + $strict + @('-c',"src/$part.c",'-o',$path))
         $obj += $path
@@ -38,13 +38,19 @@ try {
     $exe = Join-Path $Output 'LightCapture.exe'
     Invoke-Zig (@('c++','-target',$target,'-O2','-s','-municode','-Wl,--subsystem,windows') +
         $obj + @($stitch,$resources,'-ldwmapi','-lgdi32','-luser32','-lmsimg32','-lole32','-lshell32','-ladvapi32',
-        '-lwindowscodecs','-lmfplat','-lmfreadwrite','-lmfuuid','-luuid','-o',$exe))
+        '-lwindowscodecs','-lmfplat','-lmfreadwrite','-lmfuuid','-luuid','-lwinmm','-o',$exe))
     $stitchTest = Join-Path $Output 'stitch-test.exe'
     Invoke-Zig (@('c++','-std=c++17') + $strict + @('-I','src','tests/test_vertical_stitch.cpp','-o',$stitchTest))
     Invoke-BuiltTest $stitchTest
     $nv12Test = Join-Path $Output 'nv12-test.exe'
     Invoke-Zig (@('cc','-std=c11') + $strict + @('-I','src','tests/nv12_test.c','-o',$nv12Test))
     Invoke-BuiltTest $nv12Test
+    $paletteTest = Join-Path $Output 'palette-test.exe'
+    Invoke-Zig (@('cc','-std=c11') + $strict + @('-I','src','tests/palette_test.c','-o',$paletteTest))
+    Invoke-BuiltTest $paletteTest
+    $scrollTest = Join-Path $Output 'scrollbar-test.exe'
+    Invoke-Zig (@('cc','-std=c11') + $strict + @('-I','src','tests/scrollbar_test.c','-o',$scrollTest))
+    Invoke-BuiltTest $scrollTest
 } finally {
     Pop-Location
 }
